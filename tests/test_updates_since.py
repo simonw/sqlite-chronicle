@@ -2,6 +2,51 @@ from sqlite_chronicle import enable_chronicle, updates_since, Change
 from sqlite_utils import Database
 import pytest
 from unittest.mock import ANY
+import sqlite3
+
+
+@pytest.mark.parametrize(
+    "key, change, expected_key",
+    [
+        ("id", "id = 2", (2,)),
+        ("id, label", "label = 'b', value = 'new'", (1, "b")),
+    ],
+)
+def test_primary_key_update(key, change, expected_key):
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        f"CREATE TABLE items(id INTEGER, label TEXT, value TEXT, PRIMARY KEY({key}))"
+    )
+    conn.execute("INSERT INTO items VALUES (1, 'a', 'old')")
+    enable_chronicle(conn, "items")
+    # A distinct timestamp proves that the move didn't create a fresh row.
+    conn.execute("UPDATE _chronicle_items SET __added_ms = 123")
+    (original,) = updates_since(conn, "items")
+    conn.execute(f"UPDATE items SET {change}")
+    (renamed,) = updates_since(conn, "items", since=original.version)
+    assert renamed.pks == expected_key
+    assert renamed.added_ms == original.added_ms
+    assert renamed.version == original.version + 1
+    assert not renamed.deleted
+    assert list(updates_since(conn, "items")) == [renamed]
+    conn.execute("UPDATE items SET id = id, label = label")
+    assert not list(updates_since(conn, "items", since=renamed.version))
+
+
+def test_move_to_deleted_key():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+    conn.executemany("INSERT INTO items VALUES (?)", [(1,), (2,)])
+    enable_chronicle(conn, "items")
+    conn.execute("UPDATE _chronicle_items SET __added_ms = 123 WHERE id = 1")
+    original, _ = updates_since(conn, "items")
+    conn.execute("DELETE FROM items WHERE id = 2")
+    conn.execute("UPDATE items SET id = 2 WHERE id = 1")
+    (renamed,) = updates_since(conn, "items", since=3)
+    assert renamed.pks == (2,)
+    assert renamed.version == 4
+    assert renamed.added_ms == original.added_ms
+    assert not renamed.deleted
 
 
 @pytest.fixture

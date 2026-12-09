@@ -1,6 +1,6 @@
 import sqlite3
 import pytest
-from sqlite_chronicle import upgrade_chronicle
+from sqlite_chronicle import enable_chronicle, upgrade_chronicle, updates_since
 
 
 @pytest.fixture
@@ -57,6 +57,31 @@ def legacy_db():
 def all_triggers(conn):
     cur = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
     return {r[0] for r in cur.fetchall()}
+
+
+def test_upgrade_replaces_old_update_trigger_without_reseeding():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO items VALUES (1, 'test')")
+    enable_chronicle(conn, "items")
+    conn.execute("DROP TRIGGER chronicle_items_au")
+    conn.executescript("""
+        CREATE TRIGGER chronicle_items_au AFTER UPDATE ON items
+        WHEN OLD.name IS NOT NEW.name
+        BEGIN
+            UPDATE _chronicle_items SET __version = __version + 1 WHERE id = NEW.id;
+        END;
+    """)
+    before = list(updates_since(conn, "items"))
+    upgrade_chronicle(conn, "items")
+    schema_version = conn.execute("PRAGMA schema_version").fetchone()
+    upgrade_chronicle(conn, "items")
+    assert conn.execute("PRAGMA schema_version").fetchone() == schema_version
+    assert list(updates_since(conn, "items")) == before
+    conn.execute("UPDATE items SET id = 2")
+    (renamed,) = updates_since(conn, "items", since=before[0].version)
+    assert renamed.pks == (2,)
+    assert renamed.added_ms == before[0].added_ms
 
 
 def test_upgrade_drops_old_and_installs_new(legacy_db):

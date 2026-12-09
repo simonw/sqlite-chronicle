@@ -161,7 +161,7 @@ Note that if a row had multiple updates in between calls to this function you wi
 
 - Both `INSERT OR REPLACE` and `INSERT ... ON CONFLICT DO UPDATE` (UPSERT) are fully supported. If an `INSERT OR REPLACE` writes identical data to an existing row, no version bump occurs.
 - If a row is deleted and then re-inserted with the same primary key, `__added_ms` is reset to the time of re-insertion (and `__deleted` flips back to `0`). This treats an "undelete" as a fresh addition rather than a continuation of the original row's history.
-- Updates to columns that are part of a primary key for the record is not currently supported.
+- Changing a primary key moves its chronicle entry to the new key, preserving `__added_ms` and assigning a new version. `updates_since()` reports the row under the new key; it does not report a deletion for the old key. For tables already being tracked, call `upgrade_chronicle(conn, table_name)` to update the trigger.
 
 ## Potential applications
 
@@ -244,12 +244,17 @@ END;
 CREATE TRIGGER "chronicle_dogs_au"
 AFTER UPDATE ON "dogs"
 FOR EACH ROW
-WHEN OLD."name" IS NOT NEW."name" OR OLD."age" IS NOT NEW."age"
+WHEN OLD."id" IS NOT NEW."id" OR OLD."name" IS NOT NEW."name" OR OLD."age" IS NOT NEW."age"
 BEGIN
   UPDATE "_chronicle_dogs"
   SET __updated_ms = CAST((julianday('now') - 2440587.5)*86400*1000 AS INTEGER),
     __version = COALESCE((SELECT MAX(__version) FROM "_chronicle_dogs"),0) + 1
-  WHERE "id"=NEW."id";
+  WHERE "id"=OLD."id";
+
+  -- A key move can reuse a deleted key or replace another row. Assign
+  -- the version above before removing a destination with the highest version.
+  DELETE FROM "_chronicle_dogs" WHERE (OLD."id" IS NOT NEW."id") AND "id"=NEW."id";
+  UPDATE "_chronicle_dogs" SET "id"=NEW."id" WHERE (OLD."id" IS NOT NEW."id") AND "id"=OLD."id";
 END;
 
 CREATE TRIGGER "chronicle_dogs_ad"
