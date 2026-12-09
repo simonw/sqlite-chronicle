@@ -403,12 +403,16 @@ def upgrade_chronicle(conn: sqlite3.Connection, table_name: str) -> None:
                 if sql.startswith(f'CREATE TRIGGER "{trigger}"')
             )
             if installed[0] != update_sql.rstrip(";"):
-                # DDL does not implicitly open a transaction in sqlite3.
-                with conn:
-                    if not conn.in_transaction:
-                        conn.execute("BEGIN")
+                # Replace both parts atomically without committing caller work.
+                conn.execute("SAVEPOINT chronicle_upgrade")
+                try:
                     conn.execute(f'DROP TRIGGER "{trigger}"')
                     conn.execute(update_sql)
+                except BaseException:
+                    conn.execute("ROLLBACK TO chronicle_upgrade")
+                    raise
+                finally:
+                    conn.execute("RELEASE chronicle_upgrade")
         return
 
     # Build an ALTER + DROP + CREATE script
