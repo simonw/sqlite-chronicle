@@ -1,6 +1,6 @@
 import sqlite3
 import pytest
-from sqlite_chronicle import upgrade_chronicle
+from sqlite_chronicle import enable_chronicle, upgrade_chronicle, updates_since
 
 
 @pytest.fixture
@@ -57,6 +57,70 @@ def legacy_db():
 def all_triggers(conn):
     cur = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
     return {r[0] for r in cur.fetchall()}
+
+
+@pytest.fixture
+def db_with_old_update_trigger():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO items VALUES (1, 'test')")
+    enable_chronicle(conn, "items")
+    conn.execute("DROP TRIGGER chronicle_items_au")
+    conn.executescript("""
+        CREATE TRIGGER chronicle_items_au AFTER UPDATE ON items
+        WHEN OLD.name IS NOT NEW.name
+        BEGIN
+            UPDATE _chronicle_items SET __version = __version + 1 WHERE id = NEW.id;
+        END;
+    """)
+    return conn
+
+
+def test_upgrade_replaces_old_update_trigger_without_reseeding(
+    db_with_old_update_trigger,
+):
+    conn = db_with_old_update_trigger
+    before = list(updates_since(conn, "items"))
+    upgrade_chronicle(conn, "items")
+    schema_version = conn.execute("PRAGMA schema_version").fetchone()
+    upgrade_chronicle(conn, "items")
+    assert conn.execute("PRAGMA schema_version").fetchone() == schema_version
+    assert list(updates_since(conn, "items")) == before
+    conn.execute("UPDATE items SET id = 2")
+    (renamed,) = updates_since(conn, "items", since=before[0].version)
+    assert renamed.pks == (2,)
+    assert renamed.added_ms == before[0].added_ms
+
+
+@pytest.mark.parametrize("deny_create", [False, True])
+def test_trigger_upgrade_preserves_outer_transaction(
+    db_with_old_update_trigger, deny_create
+):
+    conn = db_with_old_update_trigger
+    trigger_sql = "SELECT sql FROM sqlite_master WHERE name = 'chronicle_items_au'"
+    old_definition = conn.execute(trigger_sql).fetchone()
+    conn.execute("BEGIN")
+    conn.execute("UPDATE items SET name = 'pending'")
+    if deny_create:
+        conn.set_authorizer(
+            lambda action, *args: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_CREATE_TRIGGER
+                else sqlite3.SQLITE_OK
+            )
+        )
+        with pytest.raises(sqlite3.DatabaseError):
+            upgrade_chronicle(conn, "items")
+        assert conn.execute(trigger_sql).fetchone() == old_definition
+    else:
+        upgrade_chronicle(conn, "items")
+        assert conn.execute(trigger_sql).fetchone() != old_definition
+
+    assert conn.in_transaction
+    assert conn.execute("SELECT name FROM items").fetchone() == ("pending",)
+    conn.rollback()
+    assert conn.execute("SELECT name FROM items").fetchone() == ("test",)
+    assert conn.execute(trigger_sql).fetchone() == old_definition
 
 
 def test_upgrade_drops_old_and_installs_new(legacy_db):

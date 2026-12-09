@@ -198,12 +198,10 @@ def _chronicle_triggers(conn: sqlite3.Connection, table_name: str) -> List[str]:
             + f') FROM "{table_name}" WHERE {match_new})'
         )
         snap_json = f"(SELECT value FROM \"{snap}\" WHERE table_name = '{escaped_name}' AND key = {snap_key})"
-        update_when = " OR ".join(f'OLD."{c}" IS NOT NEW."{c}"' for c in nonpks)
     else:
         new_json = "'[]'"
         table_json = "'[]'"
         snap_json = "'[]'"
-        update_when = "1"
 
     stmts: List[str] = []
 
@@ -250,6 +248,9 @@ def _chronicle_triggers(conn: sqlite3.Connection, table_name: str) -> List[str]:
     """).strip())
 
     # AFTER UPDATE
+    pk_changed = " OR ".join(f'OLD."{c}" IS NOT NEW."{c}"' for c in pks)
+    update_when = " OR ".join(f'OLD."{c}" IS NOT NEW."{c}"' for c in pks + nonpks)
+    assign_pk = ", ".join(f'"{c}"=NEW."{c}"' for c in pks)
     stmts.append(textwrap.dedent(f"""
     CREATE TRIGGER "chronicle_{table_name}_au"
     AFTER UPDATE ON "{table_name}"
@@ -259,7 +260,12 @@ def _chronicle_triggers(conn: sqlite3.Connection, table_name: str) -> List[str]:
       UPDATE "{chron}"
       SET __updated_ms = {ts},
         __version = {nextv}
-      WHERE {match_new};
+      WHERE {match_old};
+
+      -- A key move can reuse a deleted key or replace another row. Assign
+      -- the version above before removing a destination with the highest version.
+      DELETE FROM "{chron}" WHERE ({pk_changed}) AND {match_new};
+      UPDATE "{chron}" SET {assign_pk} WHERE ({pk_changed}) AND {match_old};
     END;
     """).strip())
 
@@ -363,11 +369,12 @@ def list_chronicled_tables(conn: sqlite3.Connection) -> List[str]:
 
 def upgrade_chronicle(conn: sqlite3.Connection, table_name: str) -> None:
     """
-    Migrate a *legacy* chronicle table:
+    Update an installed chronicle table and its triggers:
 
     - If _chronicle_<table_name> does not exist → no-op
     - If it *does* exist and still has columns named
       added_ms, updated_ms, version, deleted then migrate to new table
+    - Otherwise refresh the update trigger if its definition has changed
     """
     chron = f"_chronicle_{table_name}"
     cur = conn.cursor()
@@ -380,11 +387,33 @@ def upgrade_chronicle(conn: sqlite3.Connection, table_name: str) -> None:
     if not cur.fetchone():
         return
 
-    # Inspect its columns, bail if we're already on the new schema
+    # A current-format table may still have triggers from a previous release.
     cur.execute(f'PRAGMA table_info("{chron}")')
     cols = [r[1] for r in cur.fetchall()]
     if "added_ms" not in cols:
-        return  # already migrated
+        trigger = f"chronicle_{table_name}_au"
+        installed = cur.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+            (trigger,),
+        ).fetchone()
+        if installed:
+            update_sql = next(
+                sql
+                for sql in _chronicle_triggers(conn, table_name)
+                if sql.startswith(f'CREATE TRIGGER "{trigger}"')
+            )
+            if installed[0] != update_sql.rstrip(";"):
+                # Replace both parts atomically without committing caller work.
+                conn.execute("SAVEPOINT chronicle_upgrade")
+                try:
+                    conn.execute(f'DROP TRIGGER "{trigger}"')
+                    conn.execute(update_sql)
+                except BaseException:
+                    conn.execute("ROLLBACK TO chronicle_upgrade")
+                    raise
+                finally:
+                    conn.execute("RELEASE chronicle_upgrade")
+        return
 
     # Build an ALTER + DROP + CREATE script
     script = f"""
@@ -451,9 +480,10 @@ def updates_since(
     # build select
     chron = f"_chronicle_{table_name}"
     pks = ", ".join(f'c."{c}"' for c in pk_names)
-    originals = ", ".join(f't."{c}"' for c in non_pk)
     select = ", ".join(
-        [pks, originals, "c.__added_ms", "c.__updated_ms", "c.__version", "c.__deleted"]
+        [pks]
+        + [f't."{c}"' for c in non_pk]
+        + ["c.__added_ms", "c.__updated_ms", "c.__version", "c.__deleted"]
     )
     join = " AND ".join(f'c."{c}" = t."{c}"' for c in pk_names)
 
